@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ramiel"
+version = "0.2.0"
+description = "Headless Game Boy / Game Boy Color emulator for AI research"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+neat = ["neat-python>=0.92"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "ramiel._native"

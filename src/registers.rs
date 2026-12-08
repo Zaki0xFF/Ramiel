@@ -1,9 +1,11 @@
+use serde::{Deserialize, Serialize};
+
 const ZERO_FLAG_BYTE_POSITION: u8 = 7;
 const SUBTRACT_FLAG_BYTE_POSITION: u8 = 6;
 const HALF_CARRY_FLAG_BYTE_POSITION: u8 = 5;
 const CARRY_FLAG_BYTE_POSITION: u8 = 4;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FlagsRegister {
     pub zero: bool,
     pub subtract: bool,
@@ -20,6 +22,7 @@ pub enum JumpCondition {
     NotCarry,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Registers {
     pub a: u8,
     pub b: u8,

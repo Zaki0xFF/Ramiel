@@ -1,329 +1,307 @@
-use crate::gpu::*;
 use crate::apu::APU;
+use crate::cartridge::Cartridge;
+use crate::gpu::*;
 use crate::instructions::*;
 use crate::registers::*;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CPU {
     pub registers: Registers,
     pub pc: u16,
     pub sp: u16,
     pub bus: MemoryBus,
     is_halted: bool,
+    /// Set after executing an illegal opcode; the real CPU locks up.
+    locked: bool,
+    /// System (single-speed) T-cycles taken by the last `step()`.
     pub cycle_count: u16,
+    /// Total system T-cycles since power on.
     pub total_cycles: u64,
+    #[serde(skip)]
     pub debug_mode: bool,
     ime_enable_delay: u8,
 }
 
-#[allow(dead_code)]
-pub struct MemoryBus {
-    pub memory: [u8; 0xFFFF + 1],
-    pub cartridge_data: Vec<u8>,
-    pub rom_bank: u8,
-    pub gpu: GPU,
-    pub apu: APU,
-    pub div_counter: u16,
-    pub tima_counter: u16,
-    pub mbc_type: u8,
-    pub ram_bank: u8,
-    pub ram_enabled: bool,
-    pub banking_mode: bool, // MBC1: 0=ROM, 1=RAM
-    pub external_ram: Vec<u8>,
-    pub joypad_state: u8, // Internal state: 1=Pressed. Bits: 0=Right, 1=Left, 2=Up, 3=Down, 4=A, 5=B, 6=Select, 7=Start
+/// CGB VRAM DMA (general purpose or HBlank).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Hdma {
+    pub source: u16,
+    pub dest: u16,
+    pub remaining: u8, // 16-byte blocks left for an HBlank transfer
+    pub active: bool,
 }
 
-impl MemoryBus {    #[inline(always)]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemoryBus {
+    /// I/O registers, HRAM and IE (0xFF00-0xFFFF); lower addresses are unused.
+    pub memory: Vec<u8>,
+    /// Work RAM: 8 banks of 4 KiB (banks 2-7 only reachable in CGB mode).
+    pub wram: Vec<u8>,
+    pub wram_bank: u8,
+    pub cart: Cartridge,
+    pub boot_rom: Option<Vec<u8>>,
+    pub gpu: GPU,
+    pub apu: APU,
+    /// Internal 16-bit system counter; DIV is its upper byte.
+    pub div_counter: u16,
+    /// Internal state: 1=Pressed. Bits: 0=Right, 1=Left, 2=Up, 3=Down, 4=A, 5=B, 6=Select, 7=Start
+    pub joypad_state: u8,
+    #[serde(skip)]
+    pub serial_out: String,
+    #[serde(skip)]
+    pub echo_serial: bool,
+
+    /// Running in Game Boy Color mode.
+    pub cgb: bool,
+    pub double_speed: bool,
+    pub speed_switch_armed: bool,
+    pub hdma: Hdma,
+    /// CPU cycles to add to the current instruction (general purpose DMA stall).
+    stall_cycles: u32,
+}
+
+impl MemoryBus {
+    pub fn new(cgb: bool) -> Self {
+        MemoryBus {
+            memory: vec![0u8; 0x10000],
+            wram: vec![0u8; 0x8000],
+            wram_bank: 1,
+            cart: Cartridge::default(),
+            boot_rom: None,
+            gpu: GPU::new(cgb),
+            apu: APU::new(44100),
+            div_counter: 0,
+            joypad_state: 0,
+            serial_out: String::new(),
+            echo_serial: false,
+            cgb,
+            double_speed: false,
+            speed_switch_armed: false,
+            hdma: Hdma::default(),
+            stall_cycles: 0,
+        }
+    }
+
+    pub fn request_interrupt(&mut self, bit: u8) {
+        self.memory[0xFF0F] |= 1 << bit;
+    }
+
+    /// Updates pressed buttons and raises the joypad interrupt on a new press.
+    pub fn set_joypad(&mut self, state: u8) {
+        if state & !self.joypad_state != 0 {
+            self.request_interrupt(4);
+        }
+        self.joypad_state = state;
+    }
+
+    fn read_joypad(&self) -> u8 {
+        let select = self.memory[0xFF00] & 0x30;
+        let mut low = 0x0F;
+        if select & 0x10 == 0 {
+            low &= !(self.joypad_state & 0x0F); // Right, Left, Up, Down
+        }
+        if select & 0x20 == 0 {
+            low &= !(self.joypad_state >> 4); // A, B, Select, Start
+        }
+        0xC0 | select | low
+    }
+
+    #[inline(always)]
+    fn wram_index(&self, addr: usize) -> usize {
+        if addr < 0xD000 {
+            addr - 0xC000
+        } else {
+            let bank = if self.cgb { self.wram_bank.max(1) as usize } else { 1 };
+            bank * 0x1000 + (addr - 0xD000)
+        }
+    }
+
+    #[inline(always)]
+    fn boot_rom_byte(&self, addr: usize) -> Option<u8> {
+        let boot = self.boot_rom.as_ref()?;
+        // CGB boot ROMs are 2304 bytes; 0x100-0x1FF is the cartridge header
+        if addr < 0x100 || (boot.len() > 0x100 && (0x200..boot.len()).contains(&addr)) {
+            Some(boot[addr])
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub fn read_byte(&self, address: u16) -> u8 {
-        let address = address as usize;
-        match address {
-            VRAM_BEGIN..=VRAM_END => self.gpu.read_vram(address - VRAM_BEGIN),
-            0xFE00..=0xFE9F => self.gpu.read_oam(address - 0xFE00),
-            0xFF00 => {
-                let mut d100 = self.memory[0xFF00];
-                d100 |= 0xCF; // Set unused bits/buttons released by default
-
-                // Bit 4 = 0 => Direction Keys Selected
-                // Bit 5 = 0 => Action Keys Selected
-                // 0 = Selected, 1 = Deselected
-                
-                if d100 & 0x10 == 0 {
-                    // Start, Select, B, A
-                    if self.joypad_state & 0x01 != 0 { d100 &= !0x01; } // Right -> A ??? No
-                    // Standard: 
-                    // Select Bit 4 (Directions): Down(3) Up(2) Left(1) Right(0)
-                    // Select Bit 5 (Actions): Start(3) Select(2) B(1) A(0)
-
-                    // My mapping in MemoryBus comment: 0=Right, 1=Left, 2=Up, 3=Down, 4=A, 5=B, 6=Select, 7=Start
-                    if self.joypad_state & 0x01 != 0 { d100 &= !0x01; } // Right
-                    if self.joypad_state & 0x02 != 0 { d100 &= !0x02; } // Left
-                    if self.joypad_state & 0x04 != 0 { d100 &= !0x04; } // Up
-                    if self.joypad_state & 0x08 != 0 { d100 &= !0x08; } // Down
-                }
-                
-                if d100 & 0x20 == 0 {
-                    // Action Keys
-                    if self.joypad_state & 0x10 != 0 { d100 &= !0x01; } // A
-                    if self.joypad_state & 0x20 != 0 { d100 &= !0x02; } // B
-                    if self.joypad_state & 0x40 != 0 { d100 &= !0x04; } // Select
-                    if self.joypad_state & 0x80 != 0 { d100 &= !0x08; } // Start
-                }
-
-                d100
+        let addr = address as usize;
+        match addr {
+            0x0000..=0x08FF if self.boot_rom.is_some() => {
+                self.boot_rom_byte(addr).unwrap_or_else(|| self.cart.read(address))
             }
-            0xA000..=0xBFFF => {
-                if self.ram_enabled {
-                    let offset = (self.ram_bank as usize * 0x2000) + (address as usize - 0xA000);
-                    if offset < self.external_ram.len() {
-                        self.external_ram[offset]
-                    } else {
-                        0xFF
-                    }
+            0x0000..=0x7FFF | 0xA000..=0xBFFF => self.cart.read(address),
+            VRAM_BEGIN..=VRAM_END => self.gpu.read_vram(addr - VRAM_BEGIN),
+            0xC000..=0xDFFF => self.wram[self.wram_index(addr)],
+            0xE000..=0xFDFF => self.wram[self.wram_index(addr - 0x2000)],
+            0xFE00..=0xFE9F => self.gpu.read_oam(addr - 0xFE00),
+            0xFEA0..=0xFEFF => 0xFF,
+            0xFF00 => self.read_joypad(),
+            0xFF02 => self.memory[addr] | 0x7E,
+            0xFF04 => (self.div_counter >> 8) as u8,
+            0xFF07 => self.memory[addr] | 0xF8,
+            0xFF0F => self.memory[addr] | 0xE0,
+            0xFF10..=0xFF3F => self.apu.read_byte(address),
+            0xFF40 => self.gpu.lcdc,
+            0xFF41 => self.gpu.read_stat(),
+            0xFF42 => self.gpu.scy,
+            0xFF43 => self.gpu.scx,
+            0xFF44 => self.gpu.ly,
+            0xFF45 => self.gpu.lyc,
+            0xFF46 => self.memory[addr],
+            0xFF47 => self.gpu.bgp,
+            0xFF48 => self.gpu.obp0,
+            0xFF49 => self.gpu.obp1,
+            0xFF4A => self.gpu.wy,
+            0xFF4B => self.gpu.wx,
+            0xFF4D if self.cgb => {
+                0x7E | (self.double_speed as u8) << 7 | self.speed_switch_armed as u8
+            }
+            0xFF4F if self.cgb => 0xFE | self.gpu.vram_bank,
+            0xFF55 if self.cgb => {
+                if self.hdma.active {
+                    self.hdma.remaining.wrapping_sub(1) & 0x7F
                 } else {
                     0xFF
                 }
             }
-            0xFF44 => self.gpu.ly,
-            0xFF10..=0xFF3F => self.apu.read_byte(address as u16),
-            0xFF4D | 0xFF4F | 0xFF51..=0xFF55 | 0xFF68..=0xFF6B | 0xFF70 => 0xFF,
-            0xE000..=0xFDFF => self.memory[address - 0x2000],
-            _ => self.memory[address],
+            0xFF68 if self.cgb => self.gpu.bcps | 0x40,
+            0xFF69 if self.cgb => self.gpu.read_bcpd(),
+            0xFF6A if self.cgb => self.gpu.ocps | 0x40,
+            0xFF6B if self.cgb => self.gpu.read_ocpd(),
+            0xFF70 if self.cgb => 0xF8 | self.wram_bank,
+            // Unmapped I/O
+            0xFF03 | 0xFF08..=0xFF0E | 0xFF4C..=0xFF7F => 0xFF,
+            _ => self.memory[addr],
         }
     }
 
     #[inline(always)]
     pub fn write_byte(&mut self, address: u16, value: u8) {
-        match address as usize {
-            // MBC Logic
-            0x0000..=0x7FFF => {
-                match self.mbc_type {
-                    0x01..=0x03 => { // MBC1
-                        match address {
-                            0x0000..=0x1FFF => { // RAM Enable
-                                self.ram_enabled = (value & 0x0F) == 0x0A;
-                            }
-                            0x2000..=0x3FFF => { // ROM Bank Low (5 bits)
-                                let mut bank_params = value & 0x1F;
-                                if bank_params == 0 { bank_params = 1; }
-                                
-                                let current_bank = self.rom_bank & 0xE0; // Keep high 3 bits (if any, typically only bit 5-6 used in advanced MBC1)
-                                let new_bank = current_bank | bank_params;
-                                
-                                // Handle special case: 0x20, 0x40, 0x60 map to 0x21, 0x41, 0x61 if masked logic applies?
-                                // Standard MBC1: 0, 0x20, 0x40, 0x60 are not reachable. 0->1 is handled.
-                                // Actually, MBC1 only has effectively 5 bits set here. The upper bits are set via 0x4000 reg if mode=0.
-                                // Let's stick to standard behavior.
-                                
-                                self.rom_bank = new_bank;
-                                self.update_rom_bank();
-                            }
-                            0x4000..=0x5FFF => { // RAM Bank or ROM Bank High
-                                if self.banking_mode {
-                                    // RAM Banking Mode
-                                    if value & 0x03 < 4 {
-                                         self.ram_bank = value & 0x03;
-                                    }
-                                } else {
-                                    // ROM Banking Mode (Upper 2 bits of ROM Bank)
-                                    let upper_bits = (value & 0x03) << 5;
-                                    self.rom_bank = (self.rom_bank & 0x1F) | upper_bits;
-                                    if self.rom_bank == 0 { self.rom_bank = 1; }
-                                    self.update_rom_bank();
-                                }
-                            }
-                            0x6000..=0x7FFF => { // Banking Mode Select
-                                self.banking_mode = (value & 0x01) != 0;
-                            }
-                            _ => {}
-                        }
+        let addr = address as usize;
+        match addr {
+            0x0000..=0x7FFF | 0xA000..=0xBFFF => self.cart.write(address, value),
+            VRAM_BEGIN..=VRAM_END => self.gpu.write_vram(addr - VRAM_BEGIN, value),
+            0xC000..=0xDFFF => {
+                let i = self.wram_index(addr);
+                self.wram[i] = value;
+            }
+            0xE000..=0xFDFF => {
+                let i = self.wram_index(addr - 0x2000);
+                self.wram[i] = value;
+            }
+            0xFE00..=0xFE9F => self.gpu.write_oam(addr - 0xFE00, value),
+            0xFEA0..=0xFEFF => {}
+            0xFF00 => self.memory[addr] = value & 0x30,
+            0xFF02 => {
+                self.memory[addr] = value;
+                // Transfer with internal clock. No link partner, so 0xFF is shifted in.
+                if value & 0x81 == 0x81 {
+                    let byte = self.memory[0xFF01];
+                    self.serial_out.push(byte as char);
+                    if self.echo_serial {
+                        use std::io::Write;
+                        print!("{}", byte as char);
+                        let _ = std::io::stdout().flush();
                     }
-                    0x0F..=0x13 => { // MBC3
-                        match address {
-                            0x0000..=0x1FFF => { // RAM/Timer Enable
-                                self.ram_enabled = (value & 0x0F) == 0x0A;
-                            }
-                            0x2000..=0x3FFF => { // ROM Bank (7 bits)
-                                let mut bank = value & 0x7F;
-                                if bank == 0 { bank = 1; }
-                                self.rom_bank = bank;
-                                self.update_rom_bank();
-                            }
-                            0x4000..=0x5FFF => { // RAM Bank Number / RTC Select
-                                if value <= 0x03 {
-                                    self.ram_bank = value;
-                                }
-                                // RTC mapping ignored for now
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {
-                        // Default / No MBC behavior (or simplistic)
-                    }
+                    self.memory[0xFF01] = 0xFF;
+                    self.memory[0xFF02] &= !0x80;
+                    self.request_interrupt(3);
                 }
             }
-             
-            // VRAM
-            VRAM_BEGIN..=VRAM_END => {
-                self.gpu.write_vram(address as usize - VRAM_BEGIN, value);
-                self.memory[address as usize] = value;
-            }
-
-            // External RAM Write 
-            0xA000..=0xBFFF => {
-                if self.ram_enabled {
-                     let offset = (self.ram_bank as usize * 0x2000) + (address as usize - 0xA000);
-                     if offset < self.external_ram.len() {
-                         self.external_ram[offset] = value;
-                     }
-                }
-            }
-
-            // GPU Registers
-            0xFF40 => {
-                // LCDC
-                self.memory[address as usize] = value;
-                self.gpu.lcdc = value;
-            }
-            0xFF41 => {
-                // STAT
-                self.memory[address as usize] = value;
-                self.gpu.stat = value;
-            }
-            0xFF42 => {
-                // SCY
-                self.memory[address as usize] = value;
-                self.gpu.scy = value;
-            }
-            0xFF43 => {
-                // SCX
-                self.memory[address as usize] = value;
-                self.gpu.scx = value;
-            }
-            0xFF44 => {
-                // LY
-                self.memory[address as usize] = value;
-                self.gpu.ly = value;
-            }
-            0xFF45 => {
-                // LYC
-                self.memory[address as usize] = value;
-                self.gpu.lyc = value;
-            }
+            0xFF04 => self.div_counter = 0,
+            0xFF10..=0xFF3F => self.apu.write_byte(address, value),
+            0xFF40 => self.gpu.write_lcdc(value),
+            0xFF41 => self.gpu.write_stat(value),
+            0xFF42 => self.gpu.scy = value,
+            0xFF43 => self.gpu.scx = value,
+            0xFF44 => {} // LY is read-only
+            0xFF45 => self.gpu.lyc = value,
             0xFF46 => {
-                // OAM DMA Transfer
-                // Transfers 160 bytes from (value * 0x100) to 0xFE00
+                // OAM DMA: copies 160 bytes from (value * 0x100) to OAM
                 let source_base = (value as u16) << 8;
                 for i in 0..160 {
                     let byte = self.read_byte(source_base + i);
-                    self.write_byte(0xFE00 + i, byte);
+                    self.gpu.write_oam(i as usize, byte);
                 }
-                self.memory[address as usize] = value;
+                self.memory[addr] = value;
             }
-            0xFF47 => {
-                // BGP
-                self.memory[address as usize] = value;
-                self.gpu.bgp = value;
-            }
-            0xFF48 => {
-                // OBP0
-                self.memory[address as usize] = value;
-                self.gpu.obp0 = value;
-            }
-            0xFF49 => {
-                // OBP1
-                self.memory[address as usize] = value;
-                self.gpu.obp1 = value;
-            }
-            0xFF4A => {
-                // WY
-                self.memory[address as usize] = value;
-                self.gpu.wy = value;
-            }
-            0xFF4B => {
-                // WX
-                self.memory[address as usize] = value;
-                self.gpu.wx = value;
-            }
-            0xFE00..=0xFE9F => {
-                self.gpu.write_oam(address as usize - 0xFE00, value);
-                self.memory[address as usize] = value;
-            }
-            0xFF04 => {
-                // DIV register: writing any value resets it to 0
-                self.memory[address as usize] = 0;
-                self.div_counter = 0;
-            }
-            0xFF01 => {
-                self.memory[address as usize] = value;
-            }
-            0xFF02 => {
-                self.memory[address as usize] = value;
-                if value & 0x80 != 0 {
-                    let byte = self.memory[0xFF01];
-                    print!("{}", byte as char);
-                    use std::io::Write;
-                    let mut file = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("serial.log")
-                        .unwrap();
-                    write!(file, "{}", byte as char).unwrap();
-                    std::io::stdout().flush().unwrap();
-                    // Clear the serial transfer control register to indicate completion
-                    self.memory[0xFF02] &= !0x80; 
+            0xFF47 => self.gpu.bgp = value,
+            0xFF48 => self.gpu.obp0 = value,
+            0xFF49 => self.gpu.obp1 = value,
+            0xFF4A => self.gpu.wy = value,
+            0xFF4B => self.gpu.wx = value,
+            0xFF4D if self.cgb => self.speed_switch_armed = value & 0x01 != 0,
+            0xFF4F if self.cgb => self.gpu.vram_bank = value & 0x01,
+            0xFF50 => {
+                if value != 0 {
+                    self.boot_rom = None;
                 }
+                self.memory[addr] = value;
             }
-            0xFF10..=0xFF3F => self.apu.write_byte(address as u16, value),
-            0xE000..=0xFDFF => {
-                self.memory[address as usize - 0x2000] = value;
+            0xFF51 if self.cgb => self.hdma.source = (self.hdma.source & 0x00FF) | (value as u16) << 8,
+            0xFF52 if self.cgb => self.hdma.source = (self.hdma.source & 0xFF00) | (value & 0xF0) as u16,
+            0xFF53 if self.cgb => {
+                self.hdma.dest = (self.hdma.dest & 0x00FF) | ((value & 0x1F) as u16) << 8
             }
-            _ => {
-                self.memory[address as usize] = value;
-            }
+            0xFF54 if self.cgb => self.hdma.dest = (self.hdma.dest & 0xFF00) | (value & 0xF0) as u16,
+            0xFF55 if self.cgb => self.start_hdma(value),
+            0xFF68 if self.cgb => self.gpu.bcps = value & 0xBF,
+            0xFF69 if self.cgb => self.gpu.write_bcpd(value),
+            0xFF6A if self.cgb => self.gpu.ocps = value & 0xBF,
+            0xFF6B if self.cgb => self.gpu.write_ocpd(value),
+            0xFF70 if self.cgb => self.wram_bank = value & 0x07,
+            _ => self.memory[addr] = value,
         }
     }
 
-    pub fn load_rom(&mut self, path: &Path) -> std::io::Result<()> {
-        let mut file = File::open(path)?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)?;
-
-        self.cartridge_data = buffer;
-        
-        if self.cartridge_data.len() > 0x147 {
-            self.mbc_type = self.cartridge_data[0x147];
+    fn start_hdma(&mut self, value: u8) {
+        let blocks = (value & 0x7F) + 1;
+        if self.hdma.active && value & 0x80 == 0 {
+            self.hdma.active = false; // cancel running HBlank DMA
+            return;
         }
-
-        // MBC1 Default Banking
-        // Bank 0 (0x0000-0x3FFF) is always the first 16KB
-        if self.cartridge_data.len() >= 0x4000 {
-            self.memory[0..0x4000].copy_from_slice(&self.cartridge_data[0..0x4000]);
+        if value & 0x80 == 0 {
+            // General purpose DMA: copy everything now, CPU is stalled meanwhile
+            for _ in 0..blocks {
+                self.hdma_block();
+            }
+            let per_block = if self.double_speed { 64 } else { 32 };
+            self.stall_cycles += blocks as u32 * per_block;
         } else {
-             self.memory[0..self.cartridge_data.len()].copy_from_slice(&self.cartridge_data);
+            self.hdma.active = true;
+            self.hdma.remaining = blocks;
         }
-
-        // Bank 1 (0x4000-0x7FFF) is mapped to the second 16KB initially
-        if self.cartridge_data.len() >= 0x8000 {
-            self.memory[0x4000..0x8000].copy_from_slice(&self.cartridge_data[0x4000..0x8000]);
-        }
-
-        Ok(())
     }
 
-    fn update_rom_bank(&mut self) {
-        let bank_offset = (self.rom_bank as usize) * 0x4000;
-        if bank_offset < self.cartridge_data.len() {
-             let end = (bank_offset + 0x4000).min(self.cartridge_data.len());
-             let len = end - bank_offset;
-             self.memory[0x4000..0x4000+len].copy_from_slice(&self.cartridge_data[bank_offset..end]);
+    fn hdma_block(&mut self) {
+        for i in 0..16 {
+            let byte = self.read_byte(self.hdma.source.wrapping_add(i));
+            let dest = (self.hdma.dest.wrapping_add(i) & 0x1FFF) as usize;
+            self.gpu.write_vram(dest, byte);
+        }
+        self.hdma.source = self.hdma.source.wrapping_add(16);
+        self.hdma.dest = (self.hdma.dest + 16) & 0x1FF0;
+    }
+
+    /// Called when the PPU enters HBlank.
+    fn on_hblank(&mut self) {
+        if self.hdma.active {
+            self.hdma_block();
+            self.stall_cycles += if self.double_speed { 64 } else { 32 };
+            self.hdma.remaining -= 1;
+            if self.hdma.remaining == 0 {
+                self.hdma.active = false;
+            }
         }
     }
 }
 
-#[allow(dead_code)]
 impl Default for CPU {
     fn default() -> Self {
         CPU {
@@ -345,22 +323,9 @@ impl Default for CPU {
             },
             pc: 0,
             sp: 0,
-            bus: MemoryBus {
-                memory: { [0u8; 0xFFFF + 1] },
-                cartridge_data: Vec::new(),
-                rom_bank: 1,
-                gpu: GPU::new(),
-                apu: APU::new(44100),
-                div_counter: 0,
-                tima_counter: 0,
-                joypad_state: 0,
-                mbc_type: 0,
-                ram_bank: 0,
-                ram_enabled: false,
-                banking_mode: false,
-                external_ram: vec![0; 32 * 1024], // 32KB SRAM
-            },
+            bus: MemoryBus::new(false),
             is_halted: false,
+            locked: false,
             cycle_count: 0,
             total_cycles: 0,
             debug_mode: false,
@@ -370,43 +335,53 @@ impl Default for CPU {
 }
 
 impl CPU {
-    pub fn _new_bootrom(path: &Path) -> std::io::Result<Self> {
-        let mut cpu = CPU::default();
-        cpu.bus.load_rom(path).unwrap();
-        let nintendo_logo = [
-            0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C,
-            0x00, 0x0D, 0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6,
-            0xDD, 0xDD, 0xD9, 0x99, 0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC,
-            0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
-        ];
+    /// Powers on a Game Boy (`cgb = false`) or Game Boy Color (`cgb = true`) with the
+    /// given cartridge. With a boot ROM execution starts at 0x0000; otherwise registers
+    /// and I/O are set to the state the official boot ROM leaves behind.
+    pub fn new(cart: Cartridge, cgb: bool, boot_rom: Option<Vec<u8>>) -> Self {
+        let mut bus = MemoryBus::new(cgb);
+        bus.cart = cart;
+        let mut cpu = CPU { bus, ..CPU::default() };
 
-        // Place Nintendo logo at 0x0104-0x0133
-        for (i, &byte) in nintendo_logo.iter().enumerate() {
-            cpu.bus.memory[0x0104 + i] = byte;
+        if let Some(boot) = boot_rom {
+            cpu.bus.boot_rom = Some(boot);
+            return cpu;
         }
-        Ok(cpu)
-    }
 
-    pub fn _new_with_rom(path: &Path, sample_rate: u32) -> std::io::Result<Self> {
-        let mut cpu = CPU::default();
-        cpu.bus.apu = APU::new(sample_rate);
-        cpu.bus.load_rom(path).unwrap();
         cpu.pc = 0x100;
         cpu.sp = 0xFFFE;
-        cpu.registers.a = 0x01;
-        cpu.registers.f = FlagsRegister {
-            zero: true,
-            subtract: false,
-            half_carry: false,
-            carry: false,
-        };
-        cpu.registers.b = 0x00;
-        cpu.registers.c = 0x00;
-        cpu.registers.d = 0xFF;
-        cpu.registers.e = 0x56;
-        cpu.registers.h = 0x00;
-        cpu.registers.l = 0x0D;
-        Ok(cpu)
+        if cgb {
+            cpu.registers.a = 0x11;
+            cpu.registers.f = 0x80.into();
+            cpu.registers.set_bc(0x0000);
+            cpu.registers.set_de(0xFF56);
+            cpu.registers.set_hl(0x000D);
+            cpu.bus.div_counter = 0x1EA0;
+        } else {
+            cpu.registers.a = 0x01;
+            cpu.registers.f = 0xB0.into();
+            cpu.registers.set_bc(0x0013);
+            cpu.registers.set_de(0x00D8);
+            cpu.registers.set_hl(0x014D);
+            cpu.bus.div_counter = 0xABCC;
+        }
+
+        let io: [(u16, u8); 24] = [
+            (0xFF00, 0xCF), (0xFF05, 0x00), (0xFF06, 0x00), (0xFF07, 0xF8),
+            (0xFF0F, 0xE1), (0xFF26, 0xF1), (0xFF10, 0x80), (0xFF11, 0xBF),
+            (0xFF12, 0xF3), (0xFF14, 0xBF), (0xFF16, 0x3F), (0xFF19, 0xBF),
+            (0xFF1A, 0x7F), (0xFF1B, 0xFF), (0xFF1C, 0x9F), (0xFF1E, 0xBF),
+            (0xFF20, 0xFF), (0xFF23, 0xBF), (0xFF24, 0x77), (0xFF25, 0xF3),
+            (0xFF40, 0x91), (0xFF47, 0xFC), (0xFF48, 0xFF), (0xFF49, 0xFF),
+        ];
+        for (addr, value) in io {
+            cpu.bus.write_byte(addr, value);
+        }
+        // Triggering channel 1 above starts the boot "ding"; silence it.
+        cpu.bus.apu.silence_channels();
+        cpu.bus.memory[0xFF0F] = 0xE1;
+        cpu.bus.memory[0xFF50] = 0x01;
+        cpu
     }
 
     fn get_instruction_cycles(&self, instruction: &Instruction) -> u16 {
@@ -424,7 +399,7 @@ impl CPU {
                     (Target::Register(_), Target::Const16()) => 2,
                     (Target::MemoryR16(_), Target::Register16(_)) => 2,
                     (Target::Register16(_), Target::Register16(_)) => 2,
-                    (Target::Register16(_), Target::Const8()) => 3,
+                    (Target::Register16(_), Target::Const8()) => 4,
                     (Target::Register(_), Target::Const8()) => 2,
                     _ => panic!("Invalid ADD instruction instruction cycle count target: {:?}, source: {:?}", target, source),
                 }
@@ -454,7 +429,7 @@ impl CPU {
             Instruction::CCF() => 1,
             Instruction::CP(target) => match target {
                 Target::Register(_) => 1,
-                Target::MemoryR16(_) => 1,
+                Target::MemoryR16(_) => 2,
                 Target::Const8() => 2,
                 _ => 1,
             },
@@ -505,7 +480,7 @@ impl CPU {
                 (Target::MemoryConst16(), Target::Register(_)) => 4,
                 (Target::MemoryConst16(), Target::Register16(_)) => 5,
                 (Target::Register16(_), Target::Register16(_)) => 2,
-                (Target::Register(_), Target::MemoryConst16()) => 3,
+                (Target::Register(_), Target::MemoryConst16()) => 4,
                 _ => panic!(
                     "Invalid LD instruction cycle count target: {:?}, source: {:?}",
                     target, source
@@ -515,8 +490,8 @@ impl CPU {
             Instruction::LDH(target, source) => match (target, source) {
                 (LDHRegister::ArithmeticTarget, LDHRegister::C) => 2,
                 (LDHRegister::C, LDHRegister::ArithmeticTarget) => 2,
-                (LDHRegister::MemA8, LDHRegister::ArithmeticTarget) => 2,
-                (LDHRegister::ArithmeticTarget, LDHRegister::MemA8) => 2,
+                (LDHRegister::MemA8, LDHRegister::ArithmeticTarget) => 3,
+                (LDHRegister::ArithmeticTarget, LDHRegister::MemA8) => 3,
                 _ => panic!(
                     "Invalid LDH instruction cycle count target: {:?}, source: {:?}",
                     target, source
@@ -594,7 +569,7 @@ impl CPU {
             Instruction::RRCA() => 1,
             Instruction::SBC(target) => match target {
                 Target::Register(_) => 1,
-                Target::MemoryR16(_) => 1,
+                Target::MemoryR16(_) => 2,
                 Target::Const8() => 2,
                 _ => panic!(
                     "Invalid SBC instruction cycle count target: {:?}",
@@ -629,7 +604,7 @@ impl CPU {
             },
             Instruction::SUB(target) => match target {
                 Target::Register(_) => 1,
-                Target::MemoryR16(_) => 1,
+                Target::MemoryR16(_) => 2,
                 Target::Const8() => 2,
                 _ => panic!("Invalid SUB instruction cycle count target: {:?}", target),
             },
@@ -645,8 +620,8 @@ impl CPU {
                 _ => 1,
             },
             Instruction::DAA() => 1,
-            Instruction::HALT() => 0,
-            Instruction::STOP() => 0,
+            Instruction::HALT() => 1,
+            Instruction::STOP() => 1,
         }
     }
 
@@ -760,16 +735,9 @@ impl CPU {
         ret
     }
 
-    fn _jump(&mut self, address: u16) {
-        self.pc = address;
-    }
-
-    pub fn step(&mut self) {
-        self.total_cycles += 4; 
-        if self.total_cycles < 10000 || self.total_cycles % 100000 == 0 {
-             // log::info!("PC: {:04X}, Op: {:02X}, SP: {:04X}, LY: {}, IME: {}", self.pc, self.bus.read_byte(self.pc), self.sp, self.bus.gpu.ly, self.registers.ime);
-        }
-        // Handle EI delay
+    /// Executes one instruction (or services an interrupt / idles while halted)
+    /// and advances the rest of the system. Returns elapsed system T-cycles.
+    pub fn step(&mut self) -> u32 {
         if self.ime_enable_delay > 0 {
             self.ime_enable_delay -= 1;
             if self.ime_enable_delay == 0 {
@@ -777,154 +745,101 @@ impl CPU {
             }
         }
 
-        // Handle interrupts
-        if self.handle_interrupts() {
-            self.cycle_count = 20;
-            self.update_timers(20);
-            self.bus.apu.step(20);
-            let (vblank, stat) = self.bus.gpu.step(20);
-            // Although interrupts are disabled during dispatch (DI), 
-            // the flags can still be set by GPU for next time.
-            if vblank { self.request_interrupt(0); }
-            if stat { self.request_interrupt(1); }
-            return;
-        }
-
-        if self.is_halted {
-            // log::info!("Halted. IE: {:02X}, IF: {:02X}, IME: {}", self.bus.read_byte(0xFFFF), self.bus.read_byte(0xFF0F), self.registers.ime);
-            self.cycle_count = 4; // HALT consumes 4 M-cycles
-            self.update_timers(16); // 4 M-cycles * 4 = 16 T-cycles
-            self.bus.apu.step(16);
-            let (vblank, stat) = self.bus.gpu.step(16);
-            if vblank {
-                self.request_interrupt(0); // VBlank
+        let cycles: u32 = if self.handle_interrupts() {
+            20
+        } else if self.is_halted || self.locked {
+            4
+        } else {
+            let mut instruction_byte = self.bus.read_byte(self.pc);
+            let prefixed = instruction_byte == 0xCB;
+            if prefixed {
+                instruction_byte = self.bus.read_byte(self.pc.wrapping_add(1));
             }
-            if stat {
-                self.request_interrupt(1); // LCD STAT
+            match Instruction::from_byte(instruction_byte, prefixed) {
+                Some(instruction) => {
+                    // Conditional timings depend on flags *before* execution
+                    let cycles = self.get_instruction_cycles(&instruction) as u32 * 4;
+                    self.pc = self.execute(instruction);
+                    cycles
+                }
+                None => {
+                    log::error!(
+                        "Illegal opcode {:#04X} at {:#06X}, CPU locked",
+                        instruction_byte,
+                        self.pc
+                    );
+                    self.locked = true;
+                    4
+                }
             }
-            return;
-        }
+        };
 
-        let mut instruction_byte = self.bus.read_byte(self.pc);
-        let prefixed = instruction_byte == 0xCB;
-        if prefixed {
-            instruction_byte = self.bus.read_byte(self.pc.wrapping_add(1));
-        }
-        let next_pc: u16 =
-            if let Some(instruction) = Instruction::from_byte(instruction_byte, prefixed) {
-                let m_cycles = self.get_instruction_cycles(&instruction);
-                let cycles = m_cycles * 4;
-                self.cycle_count = cycles;
-                
-                self.update_timers(cycles);
-                self.bus.apu.step(cycles as u64);
-                let (vblank, stat) = self.bus.gpu.step(cycles);
-                if vblank {
-                    self.request_interrupt(0); // VBlank
-                }
-                if stat {
-                    self.request_interrupt(1); // LCD STAT
-                }
-
-                self.execute(instruction)
-            } else {
-                let description = format!(
-                    "0x{}{:x}",
-                    if prefixed { "cb" } else { "" },
-                    instruction_byte
-                );
-                panic!("Unkown instruction found for: {}", description);
-            };
-
-        self.pc = next_pc;
+        let cycles = cycles + std::mem::take(&mut self.bus.stall_cycles);
+        let system_cycles = self.tick(cycles);
+        self.cycle_count = system_cycles as u16;
+        self.total_cycles += system_cycles as u64;
+        system_cycles
     }
 
-    fn request_interrupt(&mut self, bit: u8) {
-        let mut if_flag = self.bus.read_byte(0xFF0F);
-        if_flag |= 1 << bit;
-        self.bus.write_byte(0xFF0F, if_flag);
+    /// Advances timers (CPU clock) and APU/PPU/cartridge (system clock).
+    /// Returns elapsed system cycles, which are half the CPU cycles in double speed.
+    fn tick(&mut self, cpu_cycles: u32) -> u32 {
+        self.update_timers(cpu_cycles);
+        let cycles = if self.bus.double_speed { cpu_cycles / 2 } else { cpu_cycles };
+        self.bus.apu.step(cycles);
+        self.bus.cart.tick(cycles);
+        let events = self.bus.gpu.step(cycles);
+        if events.vblank {
+            self.bus.request_interrupt(0);
+        }
+        if events.stat {
+            self.bus.request_interrupt(1);
+        }
+        if events.hblank {
+            self.bus.on_hblank();
+        }
+        cycles
     }
 
     fn handle_interrupts(&mut self) -> bool {
-        let ie = self.bus.read_byte(0xFFFF);
-        let if_flag = self.bus.read_byte(0xFF0F);
-
-        if if_flag & ie != 0 {
-            self.is_halted = false;
+        let pending = self.bus.memory[0xFFFF] & self.bus.memory[0xFF0F] & 0x1F;
+        if pending == 0 {
+            return false;
         }
-
+        // Any pending interrupt wakes the CPU, even with IME off
+        self.is_halted = false;
         if !self.registers.ime {
             return false;
         }
-
-        // Priority: VBlank, STAT, Timer, Serial, Joypad
-        for i in 0..5 {
-            if (if_flag & ie) & (1 << i) != 0 {
-                self.service_interrupt(i);
-                return true; // Only service one interrupt per step
-            }
-        }
-        false
-    }
-
-    fn service_interrupt(&mut self, interrupt_bit: u8) {
+        let bit = pending.trailing_zeros() as u8; // lowest bit = highest priority
         self.registers.ime = false;
-        let if_flag = self.bus.read_byte(0xFF0F);
-        self.bus.write_byte(0xFF0F, if_flag & !(1 << interrupt_bit));// Clear the interrupt flag
-
+        self.ime_enable_delay = 0;
+        self.bus.memory[0xFF0F] &= !(1 << bit);
         self.push(self.pc);
-        self.pc = match interrupt_bit {
-            0 => 0x0040, // VBlank
-            1 => 0x0048, // LCD STAT
-            2 => 0x0050, // Timer
-            3 => 0x0058, // Serial
-            4 => 0x0060, // Joypad
-            _ => 0x0000,
-        };
-        
-        // Interrupt dispatch takes 5 M-Cycles (20 T-Cycles)
-        self.update_timers(20);
-        let (vblank, stat) = self.bus.gpu.step(20);
-        if vblank { self.request_interrupt(0); }
-        if stat { self.request_interrupt(1); }
+        self.pc = 0x0040 + bit as u16 * 8;
+        true
     }
 
-    fn update_timers(&mut self, cycles: u16) {
-        self.bus.div_counter += cycles;
-
-        // Update DIV register
-        // DIV increments every 256 cycles
-        // Because DIV increments at a fixed 16,384 Hz rate (every 256 CPU cycles) (Gameboy CPU runs at 4,194,304 Hz),
-        if self.bus.div_counter >= 256 {
-            let increments = self.bus.div_counter / 256;// Number of times DIV should increment
-
-            self.bus.div_counter %= 256; // Remainder cycles after DIV increments
-
-            // Update DIV register without triggering zeroing it through write_byte
-            let div = self.bus.memory[0xFF04];
-            self.bus.memory[0xFF04] = div.wrapping_add(increments as u8);
-        }
-
-        let tac = self.bus.read_byte(0xFF07);
-        if tac & 0x04 != 0 { // Check if Timer is Enabled (bit 2)
-            let frequency = match tac & 0x03 { // Bits 1-0 determine frequency
-                0 => 1024,
-                1 => 16,
-                2 => 64,
-                3 => 256,
-                _ => 1024,
-            };
-
-            self.bus.tima_counter += cycles;
-            while self.bus.tima_counter >= frequency {
-                self.bus.tima_counter -= frequency;
-                let tima = self.bus.read_byte(0xFF05);
+    fn update_timers(&mut self, cycles: u32) {
+        let tac = self.bus.memory[0xFF07];
+        // TIMA increments on the falling edge of one bit of the system counter
+        let bit = match tac & 0x03 {
+            0 => 9,
+            1 => 3,
+            2 => 5,
+            _ => 7,
+        };
+        for _ in 0..cycles / 4 {
+            let old = self.bus.div_counter;
+            let new = old.wrapping_add(4);
+            self.bus.div_counter = new;
+            if tac & 0x04 != 0 && (old >> bit) & 1 == 1 && (new >> bit) & 1 == 0 {
+                let tima = self.bus.memory[0xFF05];
                 if tima == 0xFF {
-                    let tma = self.bus.read_byte(0xFF06);
-                    self.bus.write_byte(0xFF05, tma);
-                    self.request_interrupt(2); // Timer Interrupt
+                    self.bus.memory[0xFF05] = self.bus.memory[0xFF06];
+                    self.bus.request_interrupt(2);
                 } else {
-                    self.bus.write_byte(0xFF05, tima + 1);
+                    self.bus.memory[0xFF05] = tima + 1;
                 }
             }
         }
@@ -1358,9 +1273,15 @@ impl CPU {
             }
             Instruction::STOP() => {
                 self.pc = self.pc.wrapping_add(2);
-                // STOP stops the system clock and oscillator, but for now we'll treat it as HALT
-                // to prevent the emulator from crashing.
-                self.is_halted = true;
+                self.bus.div_counter = 0;
+                if self.bus.cgb && self.bus.speed_switch_armed {
+                    // CGB speed switch
+                    self.bus.double_speed = !self.bus.double_speed;
+                    self.bus.speed_switch_armed = false;
+                } else {
+                    // Low-power mode until a button press; approximated as HALT
+                    self.is_halted = true;
+                }
             }
             Instruction::DAA() => {
                 let mut adjust = 0;
@@ -1591,11 +1512,6 @@ impl CPU {
                 &instruction,
                 self.bus.gpu.scx,
             );
-        }
-
-        // Temporary debug for hanging test
-        if self.pc == 0xC01A {
-             // println!("Looping at C01A, A: {:02x}", self.registers.a);
         }
 
         self.pc

@@ -4,3 +4,10 @@ vram_dump.txt
 launcher/target/
 ../.vscode/
 roms/
+.venv/
+*.sav
+*.state
+testroms/
+__pycache__/
+*.pyd
+python/python/ramiel/_native.*
